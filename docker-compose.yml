@@ -1,0 +1,157 @@
+# =====================================================================
+# Vélopolis Lake — socle de test, rejouable et jetable
+#
+# `docker compose up -d` monte le lac complet sauf le catalogue, qui a son
+# propre fichier (voir catalogue/README.md) : OpenMetadata embarque sa base,
+# son index et son ordonnanceur, et le mêler à ce fichier rendrait impossible
+# de redémarrer l'un sans l'autre.
+#
+# Empreinte : environ 3 Gio de mémoire pour ce fichier, 8 Gio avec le
+# catalogue. Vérifié sur la fiche technique des images, non mesuré.
+# =====================================================================
+name: velopolis-lake
+
+services:
+
+  # -------------------------------------------------------------------
+  # Stockage objet. Un seul nœud en test ; en production le même client
+  # S3 parle à la cible de la DSI sans changement de code, c'est la
+  # raison du choix d'une API S3 plutôt que d'un système de fichiers.
+  # -------------------------------------------------------------------
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-velopolis}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?definir dans .env}
+      MINIO_PROMETHEUS_AUTH_TYPE: public
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio-data:/data"]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  # Crée les trois zones, les groupes et leurs politiques, puis s'arrête.
+  # Idempotent : relancer `docker compose up` ne casse rien.
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-velopolis}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?definir dans .env}
+    volumes: ["./gouvernance:/gouvernance:ro"]
+    entrypoint: ["/bin/sh", "/gouvernance/init_minio.sh"]
+
+  # -------------------------------------------------------------------
+  # Courtier de messages. Redpanda et non Kafka : à 200 messages par
+  # seconde mesurés, un courtier à trois nœuds avec ZooKeeper coûterait
+  # en exploitation ce qu'il n'apporte pas en débit. L'API est celle de
+  # Kafka, donc le choix se révise sans réécrire les producteurs.
+  # -------------------------------------------------------------------
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.18
+    command:
+      - redpanda start
+      - --overprovisioned
+      - --smp 1
+      - --memory 1G
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+      - --kafka-addr PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
+    ports: ["9092:9092", "9644:9644"]
+    volumes: ["redpanda-data:/var/lib/redpanda/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redpanda-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.18
+    depends_on:
+      redpanda: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        rpk topic create gps-haute-frequence -p 6 -r 1 \
+            -c retention.ms=259200000 --brokers redpanda:29092 || true
+        rpk topic create mentions-sociales   -p 1 -r 1 \
+            -c retention.ms=259200000 --brokers redpanda:29092 || true
+        rpk topic list --brokers redpanda:29092
+
+  # -------------------------------------------------------------------
+  # Consommateur temps réel : écrit le flux en zone brute par tranches.
+  # -------------------------------------------------------------------
+  streaming:
+    build: ./ingestion
+    depends_on:
+      redpanda: { condition: service_healthy }
+      minio:    { condition: service_healthy }
+    env_file: [.env]
+    command: ["python", "-u", "stream_vers_lac.py"]
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------
+  # Ordonnanceur batch. Airflow en mode LocalExecutor : un seul conteneur
+  # au lieu de cinq, suffisant pour quatre chaînes quotidiennes.
+  # -------------------------------------------------------------------
+  airflow:
+    image: apache/airflow:2.10.5-python3.12
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/db/airflow.db
+      AIRFLOW__CORE__PARALLELISM: "4"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:-velopolis}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:?definir dans .env}
+    env_file: [.env]
+    ports: ["8080:8080"]
+    volumes:
+      - ./ingestion:/opt/airflow/dags
+      - ./cycle_de_vie:/opt/airflow/dags/cycle_de_vie
+      - airflow-db:/opt/airflow/db
+    command: ["bash", "-c", "airflow db migrate && airflow standalone"]
+
+  # -------------------------------------------------------------------
+  # Monitorage. Prometheus collecte, Alertmanager notifie. Les règles
+  # couvrent les trois exigences : espace, mémoire, état des services.
+  # -------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    depends_on: [minio, redpanda]
+    ports: ["9090:9090"]
+    volumes:
+      - ./monitorage/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitorage/regles.yml:/etc/prometheus/regles.yml:ro
+      - prometheus-data:/prometheus
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports: ["9093:9093"]
+    volumes:
+      - ./monitorage/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?definir dans .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports: ["3000:3000"]
+    volumes:
+      - ./monitorage/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  minio-data:
+  redpanda-data:
+  airflow-db:
+  prometheus-data:
+  grafana-data:

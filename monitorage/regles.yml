@@ -1,0 +1,76 @@
+# Règles d'alerte. Trois familles, qui répondent aux trois exigences :
+# espace disque, mémoire, état des services — plus la rupture de service.
+#
+# Chaque seuil porte un « for » : une alerte qui part au premier point de
+# mesure part aussi au premier hoquet, et une alerte qui crie pour rien
+# finit par être ignorée, ce qui revient à ne pas en avoir.
+groups:
+
+  - name: rupture-de-service
+    rules:
+      - alert: StockageInjoignable
+        expr: up{job="minio"} == 0
+        for: 2m
+        labels: { gravite: critique }
+        annotations:
+          resume: "Stockage objet injoignable depuis 2 minutes"
+          action: "docker compose ps minio puis docker compose logs minio"
+
+      - alert: CourtierInjoignable
+        expr: up{job="redpanda"} == 0
+        for: 2m
+        labels: { gravite: critique }
+        annotations:
+          resume: "Courtier de messages injoignable — le flux GPS n'est plus collecté"
+          action: "Les producteurs tamponnent 3 jours (retention.ms). Au-delà, perte."
+
+      - alert: IngestionArretee
+        expr: |
+          rate(redpanda_kafka_request_bytes_total{redpanda_request="produce"}[10m]) == 0
+        for: 15m
+        labels: { gravite: critique }
+        annotations:
+          resume: "Aucun message produit depuis 15 minutes alors que le courtier répond"
+          action: "Vérifier les boîtiers embarqués et la passerelle, pas le lac"
+
+  - name: espace
+    rules:
+      - alert: EspaceStockageBas
+        expr: |
+          minio_cluster_capacity_usable_free_bytes
+            / minio_cluster_capacity_usable_total_bytes < 0.20
+        for: 10m
+        labels: { gravite: avertissement }
+        annotations:
+          resume: "Moins de 20 % d'espace libre sur le stockage objet"
+          action: "Vérifier que les règles de cycle de vie tournent : mc ilm rule ls lac/brut"
+
+      - alert: EspaceStockageCritique
+        expr: |
+          minio_cluster_capacity_usable_free_bytes
+            / minio_cluster_capacity_usable_total_bytes < 0.08
+        for: 5m
+        labels: { gravite: critique }
+        annotations:
+          resume: "Moins de 8 % d'espace libre — l'ingestion va échouer"
+          action: "Purge manuelle de la zone brute la plus ancienne, puis correctif de fond"
+
+  - name: memoire
+    rules:
+      - alert: MemoireCourtierHaute
+        expr: |
+          redpanda_memory_allocated_memory
+            / (redpanda_memory_allocated_memory + redpanda_memory_free_memory) > 0.85
+        for: 10m
+        labels: { gravite: avertissement }
+        annotations:
+          resume: "Courtier au-dessus de 85 % de sa mémoire allouée"
+          action: "Réduire la rétention du sujet, ou augmenter --memory"
+
+      - alert: RetardConsommateur
+        expr: redpanda_kafka_consumer_group_lag > 2000000
+        for: 15m
+        labels: { gravite: avertissement }
+        annotations:
+          resume: "Le consommateur accuse plus de 2 M de messages de retard"
+          action: "À 200 msg/s, 2 M de retard = ~3 h. Vérifier le service streaming."

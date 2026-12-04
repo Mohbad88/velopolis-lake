@@ -1,0 +1,25 @@
+Échantillon : 720 000 relevés = 3000 véhicules x 1 h à 1 relevé / 15 s
+Extrapolation : 17 280 000 relevés/jour, 6 307 200 000 relevés/an
+
+JSON Lines brut                  144.8 Mo  210.9 o/relevé    3.39 Go/jour   1.21 To/an
+CSV brut                          56.9 Mo   82.9 o/relevé    1.33 Go/jour   0.48 To/an
+CSV + gzip                        13.6 Mo   19.8 o/relevé    0.32 Go/jour   0.11 To/an
+colonnes + LZMA, ordre arrivée     7.8 Mo   11.3 o/relevé    0.18 Go/jour   0.06 To/an
+colonnes + LZMA, trié              2.3 Mo    3.3 o/relevé    0.05 Go/jour   0.02 To/an
+
+Gain propre au compactage (tri) : x3.41
+Compression colonnaire triée vs JSON brut : x64
+
+Poids par colonne après tri (octets par relevé) :
+  horodatage         1.86   (ordre arrivée :   2.13)
+  precision_m        0.41   (ordre arrivée :   0.41)
+  latitude           0.36   (ordre arrivée :   2.35)
+  longitude          0.36   (ordre arrivée :   2.36)
+  vitesse_kmh        0.28   (ordre arrivée :   0.42)
+  statut             0.01   (ordre arrivée :   0.42)
+  batterie_pct       0.01   (ordre arrivée :   0.94)
+  type_vehicule      0.01   (ordre arrivée :   0.31)
+  vehicule_id        0.01   (ordre arrivée :   1.98)
+
+Débit moyen : 200 messages/s | pic à x3 : 600 messages/s
+Débit réseau en entrée (JSON brut) : 41 Kio/s moyen

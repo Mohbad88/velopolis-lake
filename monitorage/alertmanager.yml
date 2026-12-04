@@ -1,0 +1,27 @@
+# Les alertes critiques partent immédiatement, les avertissements sont
+# regroupés sur une heure : un avertissement n'a pas à réveiller quelqu'un.
+route:
+  receiver: exploitation
+  group_by: [alertname, composant]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [gravite="critique"]
+      receiver: astreinte
+      group_wait: 10s
+      repeat_interval: 1h
+
+receivers:
+  - name: exploitation
+    webhook_configs:
+      - url: http://exploitation-webhook:8000/alertes
+        send_resolved: true
+
+  - name: astreinte
+    webhook_configs:
+      - url: http://exploitation-webhook:8000/astreinte
+        send_resolved: true
+    # En production, ajouter ici le canal réel (courriel, messagerie
+    # d'équipe). Laissé en crochet explicite plutôt qu'en configuration
+    # fictive : une alerte envoyée nulle part est pire qu'aucune alerte.
